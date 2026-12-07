@@ -1,0 +1,91 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Helper functions
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function getUserData() {
+      return get(/databases/{database}/documents/users/$(request.auth.uid)).data;
+    }
+
+    function isSecurityStaff() {
+      return isAuthenticated() && 
+        exists(/databases/{database}/documents/users/$(request.auth.uid)) &&
+        getUserData().role in ['security', 'admin'];
+    }
+
+    // -------------------------------------------------------------
+    // USERS COLLECTION
+    // -------------------------------------------------------------
+    match /users/{userId} {
+      // Any user can read their own profile; security staff can read user profiles
+      allow read: if isOwner(userId) || isSecurityStaff();
+
+      // Normal signup: Users can only create their own profile with role == 'student'
+      // This strictly prevents users from giving themselves security/admin privileges!
+      allow create: if isOwner(userId) && 
+        request.resource.data.role == 'student' &&
+        request.resource.data.email == request.auth.token.email;
+
+      // Users can update their personal details, but CANNOT change their role
+      allow update: if isOwner(userId) && 
+        request.resource.data.role == resource.data.role;
+
+      allow delete: if false; // Profiles cannot be deleted directly
+    }
+
+    // -------------------------------------------------------------
+    // INCIDENTS COLLECTION
+    // -------------------------------------------------------------
+    match /incidents/{incidentId} {
+      // Students can ONLY read their own incidents. Security staff can read all incidents.
+      allow read: if isSecurityStaff() || (isAuthenticated() && resource.data.reporterUid == request.auth.uid);
+
+      // Any authenticated student/user can report an emergency
+      // Must start in 'Reported' status and reporterUid must match caller's uid
+      allow create: if isAuthenticated() &&
+        request.resource.data.reporterUid == request.auth.uid &&
+        request.resource.data.status == 'Reported' &&
+        request.resource.data.category in ['Medical Emergency', 'Fire', 'Security Threat', 'Harassment', 'Accident', 'Other'] &&
+        request.resource.data.location is string &&
+        request.resource.data.description is string;
+
+      // Only authorized security staff can update incident status & resolution notes
+      // Students CANNOT change status or tamper with incidents!
+      allow update: if isSecurityStaff() &&
+        request.resource.data.reporterUid == resource.data.reporterUid &&
+        request.resource.data.status in ['Reported', 'Acknowledged', 'In Progress', 'Resolved'];
+
+      allow delete: if false; // Incidents cannot be deleted (preserves audit integrity)
+    }
+
+    // -------------------------------------------------------------
+    // INCIDENT HISTORY (AUDIT LOGS)
+    // -------------------------------------------------------------
+    match /incidentHistory/{historyId} {
+      // Security staff can view any history. 
+      // Students can view history belonging to their incident.
+      allow read: if isSecurityStaff() || (
+        isAuthenticated() && 
+        exists(/databases/{database}/documents/incidents/$(resource.data.incidentId)) &&
+        get(/databases/{database}/documents/incidents/$(resource.data.incidentId)).data.reporterUid == request.auth.uid
+      );
+
+      // Status change history entries can be recorded by authenticated actors
+      // ActorUid must match the logged-in user
+      allow create: if isAuthenticated() &&
+        request.resource.data.actorUid == request.auth.uid &&
+        request.resource.data.newStatus in ['Reported', 'Acknowledged', 'In Progress', 'Resolved'];
+
+      // Audit logs are STRICTLY IMMUTABLE: cannot be updated or deleted
+      allow update, delete: if false;
+    }
+  }
+}
